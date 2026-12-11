@@ -1,15 +1,15 @@
 package com.campuslab.bookings.messaging;
 
+import com.campuslab.bookings.config.KafkaTopicProperties;
+import com.campuslab.bookings.dto.event.KafkaEventDTO;
+import com.campuslab.bookings.dto.event.ReservaEventPayloadDTO;
 import com.campuslab.bookings.model.Reserva;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
-
-import java.util.LinkedHashMap;
-import java.util.Map;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Publica a Kafka (topico bookings.events) el historial completo del ciclo
@@ -19,50 +19,61 @@ import java.util.Map;
  * las transiciones que disparan una notificacion), este metodo se llama en
  * CADA cambio de estado, incluida la creacion.
  *
- * Se usa el id de la reserva como key del mensaje para que Kafka garantice
- * el orden de los eventos de una misma reserva (van todos a la misma
- * particion). KafkaTemplate.send es asincrono: un fallo del broker no
- * bloquea ni revierte la transaccion de negocio, solo se registra el error
- * cuando el future se completa.
+ * <ul>
+ *   <li>Key = id de la reserva: todos los eventos de una misma reserva van a
+ *       la misma particion, asi Kafka garantiza su orden.</li>
+ *   <li>Value = {@link KafkaEventDTO}&lt;{@link ReservaEventPayloadDTO}&gt;,
+ *       serializado a JSON por el JsonSerializer de KafkaProducerConfig.</li>
+ *   <li>Si hay una transaccion activa, el envio se difiere a despues del
+ *       commit: si la transaccion se revierte, no se publica un evento de un
+ *       cambio que nunca ocurrio.</li>
+ *   <li>El envio es asincrono: un fallo del broker no bloquea ni revierte la
+ *       operacion de negocio; se registra en el log al completarse el future
+ *       (el productor ya reintenta internamente hasta delivery.timeout.ms).</li>
+ * </ul>
  */
 @Component
 @RequiredArgsConstructor
 @Slf4j
 public class ReservaKafkaEventPublisher {
 
-    private static final String TOPIC = "bookings.events";
-
-    private final KafkaTemplate<String, String> kafkaTemplate;
-    private final ObjectMapper objectMapper;
+    private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final KafkaTopicProperties topic;
 
     public void publicar(String type, Reserva reserva) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("reservaId", reserva.getId());
-        payload.put("recursoId", reserva.getRecursoId());
-        payload.put("usuarioSolicitanteId", reserva.getUsuarioSolicitanteId());
-        payload.put("estado", reserva.getEstado().name());
-        payload.put("fechaInicio", reserva.getFechaInicio());
-        payload.put("fechaFin", reserva.getFechaFin());
-        payload.put("aprobadoPor", reserva.getAprobadoPor());
-        payload.put("fechaAprobacion", reserva.getFechaAprobacion());
-        payload.put("motivoCancelacion", reserva.getMotivoCancelacion());
-
+        // La foto se toma ahora (no al commit) para publicar exactamente el estado de esta transicion.
+        KafkaEventDTO<ReservaEventPayloadDTO> evento = KafkaEventDTO.of(
+                type, "reserva-" + reserva.getId(), ReservaEventPayloadDTO.from(reserva));
         String key = String.valueOf(reserva.getId());
-        EventEnvelope envelope = EventEnvelope.of(type, "reserva-" + reserva.getId(), payload);
 
-        try {
-            String json = objectMapper.writeValueAsString(envelope);
-            kafkaTemplate.send(TOPIC, key, json).whenComplete((result, ex) -> {
-                if (ex != null) {
-                    log.error("No fue posible publicar el evento {} de la reserva {} en bookings.events",
-                            type, reserva.getId(), ex);
-                } else {
-                    log.info("Evento {} publicado en bookings.events (reservaId={}, eventId={})",
-                            type, reserva.getId(), envelope.eventId());
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    enviar(key, evento);
                 }
             });
-        } catch (JsonProcessingException ex) {
-            log.error("No fue posible serializar el evento {} de la reserva {}", type, reserva.getId(), ex);
+        } else {
+            enviar(key, evento);
+        }
+    }
+
+    private void enviar(String key, KafkaEventDTO<ReservaEventPayloadDTO> evento) {
+        try {
+            kafkaTemplate.send(topic.name(), key, evento).whenComplete((result, ex) -> {
+                if (ex != null) {
+                    log.error("No fue posible publicar el evento {} de la reserva {} en {} (eventId={})",
+                            evento.type(), key, topic.name(), evento.eventId(), ex);
+                } else {
+                    log.info("Evento {} publicado en {}-{}@{} (reservaId={}, eventId={})",
+                            evento.type(), topic.name(), result.getRecordMetadata().partition(),
+                            result.getRecordMetadata().offset(), key, evento.eventId());
+                }
+            });
+        } catch (RuntimeException ex) {
+            // Ej. serializacion fallida o metadata del broker no disponible antes de max.block.ms
+            log.error("No fue posible enviar el evento {} de la reserva {} a {} (eventId={})",
+                    evento.type(), key, topic.name(), evento.eventId(), ex);
         }
     }
 }
